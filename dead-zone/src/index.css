@@ -1,0 +1,155 @@
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body, #root {
+  height: 100%;
+  background: #070705;
+  color: #b89840;
+  font-family: 'Barlow Condensed', sans-serif;
+}
+
+/* ── CRT scanline overlay ─────────────────────────────────── */
+.crt-scanlines {
+  position: absolute;
+  inset: 0;
+  background-image: repeating-linear-gradient(
+    0deg,
+    transparent,
+    transparent 3px,
+    rgba(0,0,0,0.13) 3px,
+    rgba(0,0,0,0.13) 4px
+  );
+  pointer-events: none;
+  z-index: 9999;
+}
+
+/* ── Scene image CRT filter + vignette ───────────────────── */
+.scene-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  /* Vibrant, lush — let Gemini's colour palette breathe */
+  filter: contrast(1.05) saturate(1.15) brightness(1.02);
+  display: block;
+}
+
+.scene-vignette {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse at 50% 50%, transparent 55%, rgba(0,0,0,0.72) 100%);
+  pointer-events: none;
+}
+
+.scene-scanlines {
+  position: absolute;
+  inset: 0;
+  background-image: repeating-linear-gradient(
+    0deg,
+    transparent,
+    transparent 2px,
+    rgba(0,0,0,0.08) 2px,
+    rgba(0,0,0,0.08) 4px
+  );
+  pointer-events: none;
+}
+
+/* ── Startup title flicker ───────────────────────────────── */
+@keyframes crt-power-on {
+  0%   { opacity: 0; }
+  8%   { opacity: 1; }
+  12%  { opacity: 0.15; }
+  16%  { opacity: 0.95; }
+  20%  { opacity: 0.6; }
+  28%  { opacity: 1; }
+  100% { opacity: 1; }
+}
+
+.title-flicker {
+  animation: crt-power-on 1.3s ease-out both;
+}
+
+@keyframes static-flash {
+  0%   { opacity: 0.7; }
+  100% { opacity: 0; }
+}
+
+.static-overlay {
+  position: fixed;
+  inset: 0;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='200' height='200' filter='url(%23n)' opacity='0.4'/%3E%3C/svg%3E");
+  background-size: 200px 200px;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 10000;
+  animation: static-flash 0.45s ease-out both;
+}
+
+/* ── Noise meter pulse ───────────────────────────────────── */
+@keyframes noise-pulse {
+  0%, 100% { opacity: 1; }
+  50%       { opacity: 0.55; }
+}
+
+.noise-critical {
+  animation: noise-pulse 0.7s ease-in-out infinite;
+}
+
+/* ── Wound bite pulse ────────────────────────────────────── */
+@keyframes bite-pulse {
+  0%, 100% { background: #6b1010; }
+  50%       { background: #c43030; }
+}
+
+.wound-bite { animation: bite-pulse 1.2s ease-in-out infinite; }
+
+/* ── Danger sidebar pulse ────────────────────────────────── */
+@keyframes danger-bg {
+  0%, 100% { background: #090806; }
+  50%       { background: rgba(196, 48, 48, 0.06); }
+}
+
+.sidebar-danger { animation: danger-bg 1.8s ease-in-out infinite; }
+
+/* ── Suggestion button hover ─────────────────────────────── */
+.sug-btn {
+  background: transparent;
+  border: 1px solid #2a2010;
+  color: #8a7030;
+  padding: 7px 13px;
+  font-size: 14px;
+  cursor: pointer;
+  font-family: 'Barlow Condensed', sans-serif;
+  line-height: 1.3;
+  text-align: left;
+  transition: transform 0.08s, background 0.08s;
+}
+
+.sug-btn:hover:not(:disabled) {
+  background: rgba(200,160,48,0.06);
+  transform: translateX(-2px);
+}
+
+.sug-btn:disabled { opacity: 0.35; cursor: default; }
+
+/* ── Exit chip ───────────────────────────────────────────── */
+.exit-chip {
+  background: rgba(200,160,48,0.07);
+  border: 1px solid #2a2010;
+  color: #7a6428;
+  padding: 3px 9px;
+  font-size: 11px;
+  cursor: pointer;
+  font-family: 'Barlow Condensed', sans-serif;
+  letter-spacing: 1px;
+  transition: background 0.1s, color 0.1s;
+}
+
+.exit-chip:hover {
+  background: rgba(200,160,48,0.14);
+  color: #c8a030;
+}
+
+/* ── Scrollbar ───────────────────────────────────────────── */
+::-webkit-scrollbar { width: 4px; }
+::-webkit-scrollbar-track { background: #070705; }
+::-webkit-scrollbar-thumb { background: #2a2010; border-radius: 2px; }
