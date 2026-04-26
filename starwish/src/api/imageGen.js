@@ -1,3 +1,4 @@
+// Route through Vite dev proxy → no CORS issues from browser
 const GEMINI_MODEL = "gemini-3.1-flash-image-preview";
 const GEMINI_URL = `/api/gemini/v1beta/models/${GEMINI_MODEL}:generateContent`;
 
@@ -13,18 +14,38 @@ export async function generateSceneImage(prompt, seed = null) {
 }
 
 /**
- * Generate a character portrait.
+ * Generate a character portrait (default neutral).
  * Tries transparent background first; falls back to chroma-key (#FF00FF).
- * Returns a base64 data URL (possibly with transparency via canvas), or null.
  */
 export async function generatePortrait(prompt, seed = null) {
-  // First attempt: ask for transparent background directly
   const transparentPrompt = prompt + ", transparent background, PNG with alpha channel";
   const url = await _generate(transparentPrompt, seed, true);
   if (url) return url;
 
-  // Second attempt: magenta chroma-key background, strip in canvas
   const chromaPrompt = prompt + ", pure magenta #FF00FF solid flat background, no shadows";
+  const chromaUrl = await _generate(chromaPrompt, seed, true);
+  if (chromaUrl) return chromaKeyStrip(chromaUrl);
+
+  return null;
+}
+
+/**
+ * Generate a portrait of the same character at a different pose / expression.
+ * IMPORTANT: pass the same seed as the original portrait — Gemini will keep
+ * face shape, hair, outfit, palette consistent and just shift the expression.
+ *
+ * `posePrompt` is the full pose-specific prompt (built via buildPosePortraitPrompt).
+ */
+export async function generatePosePortrait(posePrompt, seed) {
+  const transparentPrompt = posePrompt + ", same character, same outfit, same hair, " +
+    "consistent with previous portrait, only the expression and pose change, " +
+    "transparent background, PNG with alpha channel";
+  const url = await _generate(transparentPrompt, seed, true);
+  if (url) return url;
+
+  const chromaPrompt = posePrompt + ", same character, same outfit, same hair, " +
+    "consistent with previous portrait, only the expression and pose change, " +
+    "pure magenta #FF00FF solid flat background, no shadows";
   const chromaUrl = await _generate(chromaPrompt, seed, true);
   if (chromaUrl) return chromaKeyStrip(chromaUrl);
 
@@ -85,28 +106,29 @@ async function _generate(prompt, seed, skipRateLimit) {
  * Strip magenta (#FF00FF) pixels from an image using an off-screen canvas.
  * Returns a new data URL with those pixels transparent.
  */
-function chromaKeyStrip(dataUrl) {
+async function chromaKeyStrip(dataUrl) {
   return new Promise((resolve) => {
     const img = new Image();
+    img.crossOrigin = "anonymous";
     img.onload = () => {
       const canvas = document.createElement("canvas");
       canvas.width = img.width;
       canvas.height = img.height;
       const ctx = canvas.getContext("2d");
       ctx.drawImage(img, 0, 0);
-      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const d = imageData.data;
+      const id = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const d = id.data;
       for (let i = 0; i < d.length; i += 4) {
         const r = d[i], g = d[i + 1], b = d[i + 2];
-        // Magenta range — generous tolerance
-        if (r > 180 && g < 80 && b > 180) {
-          d[i + 3] = 0; // transparent
+        // Magenta-ish: high R, low G, high B
+        if (r > 200 && g < 80 && b > 200) {
+          d[i + 3] = 0;
         }
       }
-      ctx.putImageData(imageData, 0, 0);
+      ctx.putImageData(id, 0, 0);
       resolve(canvas.toDataURL("image/png"));
     };
-    img.onerror = () => resolve(dataUrl); // fallback: return original
+    img.onerror = () => resolve(dataUrl);
     img.src = dataUrl;
   });
 }

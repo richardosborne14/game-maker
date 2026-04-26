@@ -1,22 +1,29 @@
 import { useState, useRef, useEffect } from "react";
 
 import { BASE_WORLD, mergeWorld } from "./state/baseWorld";
-import { makeNewCharacter, saveCharacter } from "./state/characterLibrary";
+import {
+  makeNewCharacter,
+  saveCharacter,
+  buildPosePortraitPrompt,
+} from "./state/characterLibrary";
 import { buildSystem } from "./prompts/oracleSystem";
 import { callOracle, buildUserMessage } from "./api/oracle";
+import { generatePosePortrait } from "./api/imageGen";
+import { createTTS } from "./api/tts";
 
-import TopBar          from "./components/TopBar";
-import ScenePanel      from "./components/ScenePanel";
-import Sidebar         from "./components/Sidebar";
-import DialogueBox     from "./components/DialogueBox";
-import ActionBar       from "./components/ActionBar";
-import SetupScreen     from "./components/SetupScreen";
+import TopBar           from "./components/TopBar";
+import ScenePanel       from "./components/ScenePanel";
+import Sidebar          from "./components/Sidebar";
+import DialogueBox      from "./components/DialogueBox";
+import ActionBar        from "./components/ActionBar";
+import SetupScreen      from "./components/SetupScreen";
 import CharacterCreator from "./components/CharacterCreator";
-import ChapterCard     from "./components/ChapterCard";
-import EndingScreen    from "./components/EndingScreen";
-import SeedModal       from "./components/SeedModal";
+import StoryPlanner     from "./components/StoryPlanner";
+import ChapterCard      from "./components/ChapterCard";
+import EndingScreen     from "./components/EndingScreen";
+import SeedModal        from "./components/SeedModal";
 
-// ── Phase flow: "setup" → "create" → "playing" → "ending"
+// ── Phase flow: "setup" → "create" → "plan" → "playing" → "ending" ────────────
 export default function App() {
   const [phase, setPhase]       = useState("setup");
   const [world, setWorld]       = useState(BASE_WORLD);
@@ -47,7 +54,15 @@ export default function App() {
   const [seedText, setSeedText]                 = useState("");
   const [storyMin, setStoryMin]                 = useState(false);
 
-  // Characters (managed separately so Creator can update them live)
+  // Narration
+  const ttsRef = useRef(null);
+  if (!ttsRef.current && typeof window !== "undefined") {
+    ttsRef.current = createTTS();
+  }
+  const [autoNarrate, setAutoNarrate] = useState(false);
+  const lastSpokenIdRef = useRef(null);
+
+  // Characters (managed separately so the Creator can update them live)
   const [protagonist,  setProtagonist]  = useState(() => makeNewCharacter("protagonist"));
   const [loveInterest, setLoveInterest] = useState(() => makeNewCharacter("loveInterest"));
   const [bestFriend,   setBestFriend]   = useState(() => makeNewCharacter("bestFriend"));
@@ -58,7 +73,72 @@ export default function App() {
     logEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [log, busy]);
 
-  // ── Oracle call ────────────────────────────────────────────────────────────
+  // Auto-narrate the latest log entry when toggled on
+  useEffect(() => {
+    if (!autoNarrate || log.length === 0 || busy) return;
+    const last = log[log.length - 1];
+    if (last.id === lastSpokenIdRef.current) return;
+    if (!last.narrative) return;
+    // Wait for the scene image to land before reading aloud — feels less jarring
+    if (!imageReady) return;
+    lastSpokenIdRef.current = last.id;
+    ttsRef.current?.speak(last.narrative);
+  }, [log, autoNarrate, busy, imageReady]);
+
+  const toggleAutoNarrate = () => {
+    setAutoNarrate((prev) => {
+      const next = !prev;
+      if (!next) ttsRef.current?.stop();
+      return next;
+    });
+  };
+
+  // ── Lazy pose portrait generation ─────────────────────────────────────────
+  const triggerPoseGenIfNeeded = (curWorld) => {
+    const present = curWorld.presentCharacters || [];
+    const poses = curWorld.poses || {};
+
+    present.forEach((role) => {
+      const char = curWorld[role];
+      if (!char || !char.seed) return;
+      const pose = poses[role] || "neutral";
+      // If we already have this pose cached in session state, do nothing.
+      if (char.portraits?.[pose]) return;
+      // Don't regenerate the neutral pose if a legacy portraitUrl exists — use it as neutral.
+      if (pose === "neutral" && char.portraitUrl && !char.portraits?.neutral) {
+        // Backfill the portraits map in session state (no network call, no persistence needed)
+        setWorld((prev) => {
+          if (!prev[role]) return prev;
+          return {
+            ...prev,
+            [role]: {
+              ...prev[role],
+              portraits: { ...(prev[role].portraits || {}), neutral: prev[role].portraitUrl },
+            },
+          };
+        });
+        return;
+      }
+
+      // Fire-and-forget pose gen — result lives only in session state (no localStorage)
+      const prompt = buildPosePortraitPrompt(char, pose);
+      generatePosePortrait(prompt, char.seed).then((url) => {
+        if (!url) return;
+        setWorld((prev) => {
+          if (!prev[role]) return prev;
+          return {
+            ...prev,
+            [role]: {
+              ...prev[role],
+              portraits: { ...(prev[role].portraits || {}), [pose]: url },
+            },
+          };
+        });
+      });
+    });
+  };
+
+  // ── Oracle call ───────────────────────────────────────────────────────────
   const runOracle = async (action, curWorld, curMsgs) => {
     setBusy(true);
     setErr("");
@@ -109,6 +189,9 @@ export default function App() {
         setSceneImagePrompt(parsed.imagePrompt);
       }
 
+      // Lazy pose generation for any present-but-uncached poses
+      triggerPoseGenIfNeeded(nw);
+
     } catch (e) {
       setErr(e.message);
     } finally {
@@ -116,19 +199,22 @@ export default function App() {
     }
   };
 
-  // ── Handlers ───────────────────────────────────────────────────────────────
+  // ── Handlers ──────────────────────────────────────────────────────────────
   const handleCharacterChange = (role, updated) => {
     if (role === "protagonist") setProtagonist(updated);
     else if (role === "loveInterest") setLoveInterest(updated);
     else setBestFriend(updated);
   };
 
-  const handleCreatorDone = async (goal) => {
-    // Persist chars to localStorage
+  const handleCreatorDone = () => {
+    // Persist characters to library and advance to the Story Planner phase.
     saveCharacter({ ...protagonist,  role: "protagonist" });
     saveCharacter({ ...loveInterest, role: "loveInterest" });
     saveCharacter({ ...bestFriend,   role: "bestFriend" });
+    setPhase("plan");
+  };
 
+  const handlePlannerDone = async ({ theme, mood, wish }) => {
     const seed = Math.floor(Math.random() * 2147483647);
     setImageSeed(seed);
 
@@ -137,17 +223,19 @@ export default function App() {
       protagonist:  { ...protagonist,  role: "protagonist" },
       loveInterest: { ...loveInterest, role: "loveInterest" },
       bestFriend:   { ...bestFriend,   role: "bestFriend" },
-      sessionGoal: goal,
+      theme:        theme || null,
+      mood:         mood  || null,
+      sessionGoal:  wish  || "",
     };
     setWorld(w);
     setPhase("playing");
 
-    // Show Chapter 1 card immediately
     setChapterCardNum(1);
     setShowChapterCard(true);
 
+    const wishLine = wish ? ` Her wish: "${wish}".` : "";
     await runOracle(
-      `Begin the story. ${protagonist.name} arrives at the Summer Court for the Starwish Festival. Her wish: "${goal}"`,
+      `Begin the story. ${protagonist.name} arrives — open the world with a vivid scene that fits the chosen theme and mood.${wishLine}`,
       w,
       []
     );
@@ -157,6 +245,8 @@ export default function App() {
     const t = text.trim();
     if (!t || busy) return;
     setInput("");
+    // Stop any in-progress narration so user input feels responsive
+    ttsRef.current?.stop();
     await runOracle(t, world, messages);
   };
 
@@ -180,29 +270,71 @@ export default function App() {
       if (chars.loveInterest) setLoveInterest(chars.loveInterest);
       if (chars.bestFriend)   setBestFriend(chars.bestFriend);
 
-      // Re-attach character objects into world
+      // Re-attach character objects + safe defaults for new fields
+      const protagonist  = chars.protagonist  || w.protagonist  || null;
+      const loveInterest = chars.loveInterest || w.loveInterest || null;
+      const bestFriend   = chars.bestFriend   || w.bestFriend   || null;
+
+      // If the save has no presentCharacters (e.g. saved before first turn),
+      // default to showing the protagonist so portraits are visible on resume.
+      const savedPresent = Array.isArray(w.presentCharacters) ? w.presentCharacters : [];
+      const presentCharacters = savedPresent.length > 0 ? savedPresent
+        : protagonist ? ["protagonist"] : [];
+
       const normWorld = {
-        ...BASE_WORLD, ...w,
-        stats: { ...BASE_WORLD.stats, ...(w.stats || {}) },
-        protagonist:  chars.protagonist  || w.protagonist  || null,
-        loveInterest: chars.loveInterest || w.loveInterest || null,
-        bestFriend:   chars.bestFriend   || w.bestFriend   || null,
+        ...BASE_WORLD,
+        ...w,
+        stats:           { ...BASE_WORLD.stats, ...(w.stats || {}) },
+        poses:           { ...BASE_WORLD.poses, ...(w.poses || {}) },
+        storyPlan:       w.storyPlan       ?? null,
+        storyMemory:     Array.isArray(w.storyMemory)     ? w.storyMemory     : [],
+        recentBeats:     Array.isArray(w.recentBeats)     ? w.recentBeats     : [],
+        usedSuggestions: Array.isArray(w.usedSuggestions) ? w.usedSuggestions : [],
+        theme:           w.theme           ?? null,
+        mood:            w.mood            ?? null,
+        protagonist,
+        loveInterest,
+        bestFriend,
+        presentCharacters,
       };
+
+      const isUnstarted = normWorld.turn === 0;
 
       setWorld(normWorld);
       setMessages(d.messages || []);
-      setLog([{
-        id: Date.now(), turn: normWorld.turn,
-        time: normWorld.timeOfDay,
-        action: "STORY RESUMED",
-        narrative: `The story continues… ${normWorld.protagonist?.name || "our heroine"} picks up where she left off.`,
-        event: "normal", speaker: null,
-      }]);
+
+      if (!isUnstarted) {
+        setLog([{
+          id: Date.now(), turn: normWorld.turn,
+          time: normWorld.timeOfDay,
+          action: "STORY RESUMED",
+          narrative: `The story continues… ${normWorld.protagonist?.name || "our heroine"} picks up where she left off.`,
+          event: "normal", speaker: null,
+        }]);
+        setImageReady(true);  // no image to wait for on resume
+      } else {
+        // Story was saved before the first turn — clear the log and let Oracle open it
+        setLog([]);
+        setImageReady(false);
+      }
+
       setSugs([]);
       setPhase("playing");
       setSeedOpen(false);
       setSessionStarted(true);
       setErr("");
+
+      // Auto-begin if the story never actually started
+      if (isUnstarted) {
+        setChapterCardNum(1);
+        setShowChapterCard(true);
+        const wishLine = normWorld.sessionGoal ? ` Her wish: "${normWorld.sessionGoal}".` : "";
+        runOracle(
+          `Begin the story. ${normWorld.protagonist?.name || "Our heroine"} arrives — open the world with a vivid scene that fits the chosen theme and mood.${wishLine}`,
+          normWorld,
+          []
+        );
+      }
     } catch {
       setErr("Invalid story seed — please check and try again.");
     }
@@ -218,6 +350,9 @@ export default function App() {
     setProtagonist(makeNewCharacter("protagonist"));
     setLoveInterest(makeNewCharacter("loveInterest"));
     setBestFriend(makeNewCharacter("bestFriend"));
+    ttsRef.current?.stop();
+    setAutoNarrate(false);
+    lastSpokenIdRef.current = null;
   };
 
   // ── Phase: setup ──────────────────────────────────────────────────────────
@@ -237,7 +372,7 @@ export default function App() {
     </>
   );
 
-  // ── Phase: create (character builder) ────────────────────────────────────
+  // ── Phase: create (character builder) ─────────────────────────────────────
   if (phase === "create") return (
     <CharacterCreator
       protagonist={protagonist}
@@ -245,6 +380,14 @@ export default function App() {
       bestFriend={bestFriend}
       onChange={handleCharacterChange}
       onDone={handleCreatorDone}
+    />
+  );
+
+  // ── Phase: plan (story theme/mood/wish) ───────────────────────────────────
+  if (phase === "plan") return (
+    <StoryPlanner
+      onBack={() => setPhase("create")}
+      onDone={handlePlannerDone}
     />
   );
 
@@ -295,17 +438,7 @@ export default function App() {
       />
 
       {/* Main playing area */}
-      <div style={{ flex: 1, position: "relative", overflow: "hidden", display: "flex" }}>
-
-        {/* ── Stats sidebar (slide-in) ── */}
-        {sidebarOpen && (
-          <div style={{ position: "absolute", inset: 0, zIndex: 30, display: "flex" }}>
-            <Sidebar world={world} />
-            <div style={{ flex: 1, cursor: "pointer" }} onClick={() => setSidebarOpen(false)} />
-          </div>
-        )}
-
-        {/* ── Full scene: image fills 100% ── */}
+      <div style={{ flex: 1, position: "relative", overflow: "hidden" }}>
         <ScenePanel
           imagePrompt={sceneImagePrompt}
           imageSeed={imageSeed}
@@ -313,53 +446,28 @@ export default function App() {
           onImageReady={() => setImageReady(true)}
         />
 
-        {/* ── Full history overlay ── */}
+        {sidebarOpen && (
+          <Sidebar
+            world={world}
+            log={log}
+            onClose={() => setSidebarOpen(false)}
+          />
+        )}
         {historyOpen && (
-          <div style={{
-            position: "absolute", inset: 0, zIndex: 30,
-            background: "rgba(10,5,24,0.97)",
-            display: "flex", flexDirection: "column",
-          }}>
-            <div style={{
-              padding: "12px 20px",
-              borderBottom: "1px solid rgba(212,165,120,0.12)",
-              display: "flex", justifyContent: "space-between", alignItems: "center",
-            }}>
-              <span style={{
-                fontFamily: "'Playfair Display', serif",
-                fontSize: 16, color: "rgba(232,200,152,0.7)",
-              }}>
-                ✦ Story so far — {log.length} turn{log.length !== 1 ? "s" : ""}
-              </span>
-              <button
-                onClick={() => setHistoryOpen(false)}
-                style={{
-                  background: "transparent",
-                  border: "1px solid rgba(212,165,120,0.2)",
-                  color: "rgba(212,165,120,0.5)",
-                  padding: "4px 14px", fontSize: 12,
-                  fontFamily: "'Quicksand', sans-serif",
-                  cursor: "pointer", borderRadius: 10,
-                }}
-              >
-                Close
-              </button>
-            </div>
-            <div style={{ flex: 1, overflowY: "auto", padding: "16px 24px" }}>
-              <DialogueBox
-                log={log} busy={false} sugs={[]}
-                world={world} logEndRef={logEndRef}
-              />
-            </div>
-          </div>
+          <Sidebar
+            world={world}
+            log={log}
+            historyMode
+            onClose={() => setHistoryOpen(false)}
+          />
         )}
 
-        {/* ── Bottom story drawer ── */}
+        {/* Bottom dialogue + input area */}
         <div style={{
-          position: "absolute", bottom: 0, left: 0, right: 0, zIndex: 10,
-          background: storyMin
-            ? "rgba(10,5,24,0.96)"
-            : "linear-gradient(to top, rgba(10,5,24,0.98) 0%, rgba(10,5,24,0.92) 55%, rgba(10,5,24,0.0) 100%)",
+          position: "absolute",
+          bottom: 0, left: 0, right: 0,
+          zIndex: 10,
+          background: "linear-gradient(to top, rgba(10,5,24,0.96) 60%, rgba(10,5,24,0.55) 100%)",
           paddingTop: storyMin ? 0 : 60,
           transition: "padding-top 0.25s ease",
         }}>
@@ -369,28 +477,29 @@ export default function App() {
             padding: "6px 18px 4px",
             borderTop: storyMin ? "1px solid rgba(212,165,120,0.08)" : "none",
           }}>
-            <button
-              onClick={() => setHistoryOpen(true)}
-              style={headerBtnStyle()}
-            >
+            <button onClick={() => setHistoryOpen(true)} style={headerBtnStyle()}>
               ≡ Story {log.length > 0 ? `(${log.length})` : ""}
             </button>
-            <button
-              onClick={() => setSidebarOpen(true)}
-              style={headerBtnStyle()}
-            >
+            <button onClick={() => setSidebarOpen(true)} style={headerBtnStyle()}>
               ◈ Stats
+            </button>
+            <button
+              onClick={toggleAutoNarrate}
+              style={headerBtnStyle(autoNarrate)}
+              title={autoNarrate ? "Auto-narrate is on" : "Auto-narrate is off"}
+            >
+              {autoNarrate ? "🔊 Narrating" : "🔈 Narrate"}
             </button>
             <div style={{ flex: 1 }} />
             <button
               onClick={() => setStoryMin(!storyMin)}
-              style={{ ...headerBtnStyle(), border: "none", color: "rgba(212,165,120,0.25)", fontSize: 13 }}
+              style={{ ...headerBtnStyle(), border: "none", color: "rgba(212,165,120,0.55)", fontSize: 13 }}
             >
               {storyMin ? "▴ show" : "▾"}
             </button>
           </div>
 
-          {/* Latest narrative — fades in after image ready */}
+          {/* Latest narrative — fades in after image is ready */}
           {!storyMin && (
             <div style={{
               padding: "4px 20px 6px",
@@ -432,14 +541,15 @@ export default function App() {
   );
 }
 
-function headerBtnStyle() {
+function headerBtnStyle(active = false) {
   return {
-    background: "transparent",
-    border: "1px solid rgba(212,165,120,0.15)",
-    color: "rgba(212,165,120,0.4)",
+    background: active ? "rgba(232,200,152,0.16)" : "transparent",
+    border: `1px solid ${active ? "rgba(232,200,152,0.55)" : "rgba(212,165,120,0.15)"}`,
+    color: active ? "#e8c898" : "rgba(212,165,120,0.4)",
     padding: "3px 12px", cursor: "pointer",
     fontSize: 12, fontFamily: "'Quicksand', sans-serif",
     fontWeight: 600, borderRadius: 10,
     letterSpacing: 0.5,
+    transition: "background 0.15s, color 0.15s",
   };
 }

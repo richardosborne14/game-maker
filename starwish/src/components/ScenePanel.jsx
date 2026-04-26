@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { generateSceneImage } from "../api/imageGen";
 import CharacterPortrait from "./CharacterPortrait";
+import { portraitForPose } from "../state/characterLibrary";
 
 export default function ScenePanel({ imagePrompt, imageSeed, world, onImageReady }) {
   const [displayImg, setDisplayImg]   = useState(null);
@@ -32,11 +33,10 @@ export default function ScenePanel({ imagePrompt, imageSeed, world, onImageReady
     });
   }, [imagePrompt]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Determine which characters to show, left→right layout
   const present = world?.presentCharacters ?? [];
   const speaker = world?.speaker ?? null;
+  const poses = world?.poses ?? {};
 
-  // Portrait positions: up to 3, distributed left/centre/right
   const positions = present.length === 1
     ? ["center"]
     : present.length === 2
@@ -53,7 +53,7 @@ export default function ScenePanel({ imagePrompt, imageSeed, world, onImageReady
   return (
     <div style={{ position: "absolute", inset: 0, background: "#120826", overflow: "hidden" }}>
 
-      {/* ── Background scene image ── */}
+      {/* Background scene image */}
       {displayImg && (
         <img
           src={displayImg}
@@ -89,7 +89,7 @@ export default function ScenePanel({ imagePrompt, imageSeed, world, onImageReady
       {/* Bottom gradient fade */}
       <div className="scene-bottom-fade" />
 
-      {/* ── Character portraits — visual novel style ── */}
+      {/* Character portraits — visual novel style */}
       {present.length > 0 && (
         <div style={{
           position: "absolute",
@@ -103,12 +103,17 @@ export default function ScenePanel({ imagePrompt, imageSeed, world, onImageReady
           padding: "0 40px",
         }}>
           {present.map((role, idx) => {
-            const char = getChar(role);
-            if (!char) return null;
+            const baseChar = getChar(role);
+            if (!baseChar) return null;
+
+            // Swap portraitUrl based on the character's current pose for this turn.
+            const pose = poses[role] || "neutral";
+            const url = portraitForPose(baseChar, pose);
+            const charForRender = url ? { ...baseChar, portraitUrl: url } : baseChar;
+
             const isActive = speaker === role;
             const pos = positions[idx];
 
-            // Position offsets
             const translateX = pos === "left" ? "-18%" : pos === "right" ? "18%" : "0%";
             const translateY = isActive ? "0px" : "14px";
             const opacity = isActive || speaker === null ? 1 : 0.55;
@@ -117,7 +122,7 @@ export default function ScenePanel({ imagePrompt, imageSeed, world, onImageReady
             return (
               <CharacterPortrait
                 key={role}
-                char={char}
+                char={charForRender}
                 isActive={isActive}
                 style={{
                   position: "absolute",
